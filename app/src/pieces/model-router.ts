@@ -1,20 +1,23 @@
 // src/pieces/model-router.ts
 //
-// ModelRouter v2 — sticky per session + utility isolation + auto-degrade.
+// ModelRouter v2 — sticky per session + utility isolation.
 //
 // Design (derived from observing Claude Code's traffic):
 //   - Each model has its OWN cache pool. Switching invalidates 100% of the
 //     cache in the previous model. Penalty observed: ~$3.32 for a single
 //     Sonnet→Opus switch on a 192k token context.
-//   - Therefore: sticky-by-default. Don't switch unless user explicitly asks
-//     OR the math obviously favors switching.
+//   - Therefore: sticky-by-default. Don't switch unless user explicitly asks.
 //
 // Decision priority (top wins):
 //   1. data.utility=true (caller-declared)  → utility model (Haiku), sticky untouched.
 //   2. Prefix [opus]/[sonnet]/[haiku]        → updates sticky from now on,
 //                                              emits banner with reconstruction cost.
-//   3. Auto-degrade (large context, opt-in)  → updates sticky, emits banner.
-//   4. Sticky model                          → no change, no banner, no cost.
+//   3. Sticky model                          → no change, no banner, no cost.
+//
+// HISTORY:
+//   - 2026-06-02 (Sir): removed auto-degrade-on-large-context. ModelRouter
+//     no longer switches models implicitly. Only utility flag, explicit
+//     prefix, and /model slash command change the routing decision.
 //
 // State:
 //   Map<sessionId, SessionRoute> — independent sticky per session (main, actor-*, grpc-*).
@@ -61,14 +64,6 @@ interface RoutingConfig {
   light: string;
   utility: string;
   aliases: Record<string, string>;
-  auto: {
-    degradeOnLargeContext: {
-      enabled: boolean;
-      threshold: number;
-      from: string;
-      to: string;
-    };
-  };
 }
 
 const DEFAULTS: RoutingConfig = {
@@ -82,14 +77,6 @@ const DEFAULTS: RoutingConfig = {
     sonnet: "claude-sonnet-4-6",
     haiku:  "claude-haiku-4-5",
   },
-  auto: {
-    degradeOnLargeContext: {
-      enabled: true,
-      threshold: 150_000,
-      from: "claude-opus-4-8",
-      to:   "claude-sonnet-4-6",
-    },
-  },
 };
 
 function loadRoutingConfig(): RoutingConfig {
@@ -98,6 +85,9 @@ function loadRoutingConfig(): RoutingConfig {
   // config.model (top-level "model" in settings) is the user's preferred model.
   // Use it as the default for routing unless routing.default is explicitly set.
   const configModel = raw?.model ?? null;
+  // NOTE: any `r.auto` block in saved settings is silently ignored — see
+  // history note at top of file. Older settings files won't break; the auto
+  // block is just dead data.
   return {
     enabled: r.enabled !== false,
     default: r.default ?? configModel ?? DEFAULTS.default,
@@ -105,14 +95,6 @@ function loadRoutingConfig(): RoutingConfig {
     light:   r.light   ?? DEFAULTS.light,
     utility: r.utility ?? DEFAULTS.utility,
     aliases: { ...DEFAULTS.aliases, ...(r.aliases ?? {}) },
-    auto: {
-      degradeOnLargeContext: {
-        enabled:   r.auto?.degradeOnLargeContext?.enabled !== false,
-        threshold: r.auto?.degradeOnLargeContext?.threshold ?? DEFAULTS.auto.degradeOnLargeContext.threshold,
-        from:      r.auto?.degradeOnLargeContext?.from ?? DEFAULTS.auto.degradeOnLargeContext.from,
-        to:        r.auto?.degradeOnLargeContext?.to ?? DEFAULTS.auto.degradeOnLargeContext.to,
-      },
-    },
   };
 }
 
@@ -122,8 +104,13 @@ export interface SessionRoute {
   switchCount: number;
   lastSwitchAt?: number;
   lastReason?: string;
-  /** True when the user explicitly chose this model (prefix or slash command).
-   *  Auto-degrade is suppressed while this flag is set. */
+  /**
+   * True when the user explicitly chose this model (prefix or slash command).
+   * Kept for backward compatibility with route files persisted before the
+   * auto-degrade removal (2026-06-02). New code never reads it for routing
+   * decisions — every switch now requires an explicit user action by
+   * construction.
+   */
   userForced?: boolean;
 }
 
@@ -208,7 +195,7 @@ export class ModelRouterPiece implements Piece {
       });
     }
 
-    log.info("ModelRouter v2: started (sticky + utility + auto-degrade)");
+    log.info("ModelRouter v2: started (sticky + utility, explicit switches only)");
   }
 
   async stop(): Promise<void> {
@@ -299,7 +286,7 @@ export class ModelRouterPiece implements Piece {
 
   /**
    * Main entry. For every ai.request:
-   *   - decide model (utility / prefix / auto-degrade / sticky)
+   *   - decide model (utility / prefix / sticky)
    *   - apply override on session
    *   - clean message text if prefix was stripped
    *   - emit decision/switch events + banner if applicable
@@ -324,7 +311,7 @@ export class ModelRouterPiece implements Piece {
     // A "next-only" override would be consumed by turn 1 and lost on turn 2.
     // Sticky persists until the next routing decision changes it — which is
     // the semantics we actually want: keep the model decision until the user
-    // (or auto-degrade) explicitly switches.
+    // explicitly switches via prefix or /model command.
     const managed = this.sessions.peek(target);
     const session = managed?.session as any;
     if (session?.setStickyModelOverride) {
@@ -429,35 +416,10 @@ export class ModelRouterPiece implements Piece {
       log.debug({ tag, sessionId }, "ModelRouter: unknown prefix, ignored");
     }
 
-    // ── 3. Auto-degrade on large context ────────────────────────────────
-    // Skip if the user explicitly forced a model — respect their choice.
-    if (cfg.auto.degradeOnLargeContext.enabled && route.sticky === cfg.auto.degradeOnLargeContext.from && !route.userForced) {
-      const ctxTokens = this.estimateCtxTokens(sessionId);
-      if (ctxTokens > cfg.auto.degradeOnLargeContext.threshold) {
-        const newModel = cfg.auto.degradeOnLargeContext.to;
-        const cost = ctxTokens * priceOf(newModel).cacheWrite / 1_000_000;
-        const prev = route.sticky;
-        route.sticky = newModel;
-        route.switchCount++;
-        route.lastSwitchAt = Date.now();
-        route.lastReason = "auto-degrade:large-ctx";
-        saveRouteState(sessionId, route);
-
-        this.emitSwitch(sessionId, prev, newModel, ctxTokens, cost, "auto-degrade:large-ctx");
-        this.emitBanner(sessionId, prev, newModel, ctxTokens, cost, "auto-degrade:large-ctx");
-
-        return {
-          model: newModel,
-          cleanText: text,
-          reason: "auto-degrade:large-ctx",
-          stickyChanged: true,
-          switchCostUsd: cost,
-          ctxTokens,
-        };
-      }
-    }
-
-    // ── 4. Sticky (default path, ~95% of calls) ─────────────────────────
+    // ── 3. Sticky (default path) ────────────────────────────────────────
+    // No implicit switches. The only ways to change `route.sticky` are
+    // explicit user actions: the [opus]/[sonnet]/[haiku] prefix (handled
+    // above) or the /model slash command (via setStickyModel()).
     return {
       model: route.sticky,
       cleanText: text,
@@ -494,11 +456,9 @@ export class ModelRouterPiece implements Piece {
     costUsd: number,
     reason: string,
   ): void {
-    const reasonLabel = reason.startsWith("auto-degrade")
-      ? "Auto-degrade (large context)"
-      : reason.startsWith("prefix:")
-        ? `Explicit ${reason}`
-        : reason;
+    const reasonLabel = reason.startsWith("prefix:")
+      ? `Explicit ${reason}`
+      : reason;
 
     // Compose banner. Surfaced as a `system` timeline entry via ChatPiece —
     // it appears inline above the next assistant message and is non-blocking.
